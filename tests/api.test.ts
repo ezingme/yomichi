@@ -95,3 +95,59 @@ test("missing dictionary is explicit, kana-only conversion still works", async (
     await app.close();
   }
 });
+
+test("request quota returns HTTP 429 with a browser-readable Retry-After", async (t) => {
+  const app = await buildApp({
+    repository: () => repo,
+    rateMax: 1,
+    origins: ["https://demo.example"],
+  });
+  t.after(() => app.close());
+  const request = {
+    method: "POST" as const,
+    url: "/v1/analyze",
+    payload: { text: "食べる" },
+    headers: { origin: "https://demo.example" },
+  };
+  assert.equal((await app.inject(request)).statusCode, 200);
+  const limited = await app.inject(request);
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.json().error.code, "RATE_LIMITED");
+  assert.ok(Number(limited.headers["retry-after"]) > 0);
+  assert.equal(limited.headers["access-control-expose-headers"], "retry-after");
+});
+
+test("analysis saturation returns HTTP 429 with a short Retry-After", async (t) => {
+  const dictionary = new MemoryDictionary([entry("1", "食べる", "たべる", "v1")]);
+  let markAllActive!: () => void;
+  let release!: () => void;
+  const allActive = new Promise<void>((resolve) => { markAllActive = resolve; });
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const metadata = dictionary.metadata.bind(dictionary);
+  let active = 0;
+  dictionary.metadata = async () => {
+    if (++active === 8) markAllActive();
+    await hold;
+    return metadata();
+  };
+  const app = await buildApp({ repository: () => dictionary });
+  t.after(() => app.close());
+  const analyze = () =>
+    app.inject({
+      method: "POST",
+      url: "/v1/analyze",
+      payload: { text: "食べる" },
+    });
+  const pending = Array.from({ length: 8 }, () => analyze());
+  try {
+    await allActive;
+    const busy = await analyze();
+    assert.equal(busy.statusCode, 429);
+    assert.equal(busy.json().error.code, "BUSY");
+    assert.equal(busy.headers["retry-after"], "1");
+  } finally {
+    release();
+    for (const response of await Promise.all(pending))
+      assert.equal(response.statusCode, 200);
+  }
+});

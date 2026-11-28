@@ -187,6 +187,10 @@ const result = await api.analyze({ text: "猫は魚を食べました。", limit
 
 Use a reverse proxy for TLS and deployment-level request limits. Bindings in Compose are localhost-only. `API_KEY` protects `/v1/*`; **never embed a private key in `VITE_*` or frontend JavaScript**. A public Playground needs a rate-limited public endpoint or a server-side proxy with its own quotas. Default IP rate limiting trusts the socket address, not arbitrary forwarding headers; configure your trusted edge deliberately. Input text is not logged by the application.
 
+The API defaults to 60 requests per minute per IP. For a private batch workload, set `RATE_LIMIT=600` in `.env` if your deployment can sustain that rate, then apply it with `docker compose up -d --build --force-recreate api`. Keep the import queue paced below the configured limit. Both quota exhaustion (`RATE_LIMITED`) and temporary analysis saturation (`BUSY`) return HTTP 429 with `Retry-After`. The SDK retries 429 up to twice by default, honoring that header for waits of up to 60 seconds per retry and backing off when the header is absent. Set `maxRetries: 0` if the caller handles retries, and use `YomichiClientError.retryAfterMs` when the server specifies a wait. The SDK's `timeoutMs` applies to each HTTP attempt.
+
+For exam passages over 500 Unicode code points, split at sentence or paragraph boundaries before calling `/v1/analyze`. Keep the original separators and add each chunk's UTF-16 start position to its token offsets when assembling the full passage. Use a stable file/question/segment key to checkpoint completed work across import restarts.
+
 Imports require a dedicated connection and run in a transaction; a failed/empty import leaves the active version unchanged. Old versions are retained to keep in-flight requests consistent. Provision disk headroom for old/new dictionaries, indexes and WAL. Garbage collection of obsolete datasets is a manual operator task; do not delete a dataset while requests may still use it. Database migration is explicit, never an automatic dictionary build at API startup. No storage-size or RAM reduction is claimed yet.
 
 ### Dictionary maintenance

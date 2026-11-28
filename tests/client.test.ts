@@ -47,3 +47,66 @@ test("SDK and CLI use the live HTTP API including typed failures", async () => {
     await app.close();
   }
 });
+
+test("SDK retries a rate-limited analysis with the same request", async () => {
+  const requests: RequestInit[] = [];
+  const fetch: typeof globalThis.fetch = async (_url, request) => {
+    requests.push(request!);
+    if (requests.length === 1)
+      return new Response("Too many requests", {
+        status: 429,
+        headers: { "retry-after": "0" },
+      });
+    return Response.json({ candidates: [] });
+  };
+  const api = new YomichiClient("http://local", { fetch, apiKey: "test-key" });
+  assert.deepEqual(await api.analyze({ text: "猫" }), { candidates: [] });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].headers, requests[1].headers);
+  assert.equal(requests[0].body, requests[1].body);
+  assert.notEqual(requests[0].signal, requests[1].signal);
+});
+
+test("SDK bounds retry attempts and preserves rate-limit errors", async () => {
+  const cases = [
+    { header: "0", attempts: 3, retryAfterMs: 0 },
+    { header: "Thu, 01 Jan 1970 00:00:00 GMT", attempts: 3, retryAfterMs: 0 },
+    { header: "61", attempts: 1, retryAfterMs: 61_000 },
+    { header: "1", maxRetries: 0, attempts: 1, retryAfterMs: 1000 },
+  ];
+  for (const { header, maxRetries, attempts, retryAfterMs } of cases) {
+    let calls = 0;
+    const fetch: typeof globalThis.fetch = async () => {
+      calls++;
+      return Response.json(
+        { error: { code: "BUSY", message: "Retry shortly." } },
+        { status: 429, headers: { "retry-after": header } },
+      );
+    };
+    const api = new YomichiClient("http://local", { fetch, maxRetries });
+    await assert.rejects(
+      () => api.analyze({ text: "猫" }),
+      (error: unknown) =>
+        error instanceof YomichiClientError &&
+        error.status === 429 &&
+        error.code === "BUSY" &&
+        error.retryAfterMs === retryAfterMs,
+    );
+    assert.equal(calls, attempts);
+  }
+});
+
+test("SDK preserves the status of non-JSON proxy errors without retrying", async () => {
+  let calls = 0;
+  const fetch: typeof globalThis.fetch = async () => {
+    calls++;
+    return new Response("<html>Bad gateway</html>", { status: 502 });
+  };
+  const api = new YomichiClient("http://local", { fetch });
+  await assert.rejects(
+    () => api.analyze({ text: "猫" }),
+    (error: unknown) =>
+      error instanceof YomichiClientError && error.status === 502,
+  );
+  assert.equal(calls, 1);
+});

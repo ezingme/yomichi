@@ -20,6 +20,7 @@ services:
       HOST: 0.0.0.0
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       API_KEY: ${API_KEY:-}
+      RATE_LIMIT: "${RATE_LIMIT:-60}"
       ICHIRAN_DATABASE_URL: ${ICHIRAN_DATABASE_URL:-}
       ICHIRAN_DATABASE_VERSION: ${ICHIRAN_DATABASE_VERSION:-}
     depends_on:

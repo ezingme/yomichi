@@ -115,6 +115,7 @@ export async function buildApp(options: ServerOptions) {
     origin: options.origins ?? [],
     methods: ["GET", "POST", "OPTIONS"],
     allowedHeaders: ["content-type", "x-api-key"],
+    exposedHeaders: ["retry-after"],
   });
   await app.register(rateLimit, {
     max: options.rateMax ?? 60,
@@ -149,6 +150,8 @@ export async function buildApp(options: ServerOptions) {
     // log server-side failures; the path only, since queries and bodies carry user text
     if (status >= 500)
       console.error(`[yomichi] ${req.method} ${req.url.split("?")[0]} failed: ${(e as Error).message}`);
+    if (error instanceof YomichiError && error.code === "BUSY")
+      reply.header("retry-after", "1");
     reply.status(status).send({
       error: {
         code:
