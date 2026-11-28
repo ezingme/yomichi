@@ -1,5 +1,5 @@
 import { alignKanjiReadings } from "../../dictionary/src/alignment.js";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest, type FastifySchemaValidationError } from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
@@ -18,9 +18,15 @@ import {
 } from "../../core/src/kana.js";
 import {
   YomichiError,
+  type Analysis,
+  type AnalysisLimits,
   type AnalyzeOptions,
+  type BatchAnalysis,
+  type BatchAnalysisItem,
   type DictionaryRepository,
+  type LongAnalysis,
 } from "../../core/src/types.js";
+import { splitAnalysisText } from "./analysis-chunks.js";
 import {
   basicSplit,
   normalizeJapanese,
@@ -60,10 +66,14 @@ export interface ServerOptions {
   apiKey?: string;
   origins?: string[];
   rateMax?: number;
+  maxTextLength?: number;
+  bodyLimit?: number;
+  maxConcurrentAnalysis?: number;
 }
-const text = { type: "string", minLength: 1, maxLength: 1000 };
-const fields = {
-  text,
+
+const MAX_BATCH_ITEMS = 16;
+const textField = (maxLength: number) => ({ type: "string", minLength: 1, maxLength });
+const analysisFields = {
   limit: { type: "integer", minimum: 1, maximum: 5 },
   romanization: {
     type: "string",
@@ -81,19 +91,44 @@ const fields = {
   includeGlosses: { type: "boolean" },
   includeConjugation: { type: "boolean" },
   engine: { type: "string", enum: ["auto", "ichiran", "legacy"] },
-  segmentationHints: {
-    type: "array",
-    maxItems: 501,
-    uniqueItems: true,
-    items: { type: "integer", minimum: 0 },
-  },
 };
-const body = {
-  type: "object",
-  required: ["text"],
-  additionalProperties: false,
-  properties: fields,
-};
+function analysisBody(maxLength: number) {
+  return {
+    type: "object",
+    required: ["text"],
+    additionalProperties: false,
+    properties: {
+      ...analysisFields,
+      text: textField(maxLength),
+      segmentationHints: {
+        type: "array",
+        maxItems: maxLength + 1,
+        uniqueItems: true,
+        items: { type: "integer", minimum: 0 },
+      },
+    },
+  };
+}
+
+function analysisValidationError(errors: FastifySchemaValidationError[]) {
+  const overflow = errors.find(({ instancePath, keyword }) =>
+    instancePath === "/text" && keyword === "maxLength");
+  if (overflow)
+    return new YomichiError(
+      "INVALID_TEXT",
+      `Text must contain 1–${overflow.params.limit} Unicode characters.`,
+    );
+  return new YomichiError(
+    "INVALID_REQUEST",
+    errors.map(({ instancePath, message }) => `body${instancePath} ${message ?? "is invalid"}`).join(", "),
+  );
+}
+
+function positiveInteger(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1)
+    throw new RangeError(`${name} must be a positive integer.`);
+  return value;
+}
 const ichiranNotReady = () =>
   new YomichiError(
     "ICHIRAN_NOT_READY",
@@ -105,8 +140,26 @@ const ichiranMethod = {
   enum: Object.keys(ROMANIZATION_METHODS),
 };
 export async function buildApp(options: ServerOptions) {
+  const maxTextLength = positiveInteger(options.maxTextLength ?? 2000, "MAX_TEXT_LENGTH");
+  const bodyLimit = positiveInteger(options.bodyLimit ?? 65_536, "BODY_LIMIT");
+  const maxConcurrentAnalysis = positiveInteger(
+    options.maxConcurrentAnalysis ?? 8,
+    "MAX_CONCURRENT_ANALYSIS",
+  );
+  const maxLongTextLength = Math.min(maxTextLength * MAX_BATCH_ITEMS, bodyLimit);
+  const rateLimitPerMinute = options.rateMax ?? 60;
+  const limits: AnalysisLimits = {
+    maxTextLength,
+    maxLongTextLength,
+    bodyLimit,
+    maxBatchItems: MAX_BATCH_ITEMS,
+    maxConcurrentAnalysis,
+    rateLimitPerMinute,
+  };
+  const body = analysisBody(maxTextLength);
+  const analysisText = body.properties.text;
   const app = Fastify({
-    bodyLimit: 16384,
+    bodyLimit,
     logger: false,
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
     requestTimeout: 20000,
@@ -118,7 +171,7 @@ export async function buildApp(options: ServerOptions) {
     exposedHeaders: ["retry-after"],
   });
   await app.register(rateLimit, {
-    max: options.rateMax ?? 60,
+    max: rateLimitPerMinute,
     timeWindow: "1 minute",
   });
   await app.register(swagger, {
@@ -138,21 +191,21 @@ export async function buildApp(options: ServerOptions) {
     },
   });
   await app.register(swaggerUI, { routePrefix: "/docs" });
-  app.setErrorHandler((e, req, reply) => {
+  function requestFailure(e: unknown, req: FastifyRequest): Extract<BatchAnalysisItem, { ok: false }> {
     // configuration problems (database down, schema missing) get a clear message
-    const error = (databaseError(e) ?? e) as Error & { validation?: unknown; statusCode?: number };
+    const error = (databaseError(e) ?? e) as (Error & { validation?: unknown; statusCode?: number }) | null;
     const status =
       error instanceof YomichiError
         ? error.status
-        : error.validation
+        : error?.validation
           ? 400
-          : (error.statusCode ?? 500);
+          : (error?.statusCode ?? 500);
     // log server-side failures; the path only, since queries and bodies carry user text
     if (status >= 500)
-      console.error(`[yomichi] ${req.method} ${req.url.split("?")[0]} failed: ${(e as Error).message}`);
-    if (error instanceof YomichiError && error.code === "BUSY")
-      reply.header("retry-after", "1");
-    reply.status(status).send({
+      console.error(`[yomichi] ${req.method} ${req.url.split("?")[0]} failed: ${(e as Error | null)?.message}`);
+    return {
+      ok: false,
+      status,
       error: {
         code:
           error instanceof YomichiError
@@ -167,9 +220,14 @@ export async function buildApp(options: ServerOptions) {
         message:
           status >= 500 && !(error instanceof YomichiError)
             ? "Service unavailable. Check server configuration."
-            : error.message,
+            : error?.message ?? `HTTP ${status}`,
       },
-    });
+    };
+  }
+  app.setErrorHandler((e, req, reply) => {
+    const { status, error } = requestFailure(e, req);
+    if (error.code === "BUSY") reply.header("retry-after", "1");
+    reply.status(status).send({ error });
   });
   app.addHook("onRequest", async (req) => {
     if (
@@ -190,7 +248,7 @@ export async function buildApp(options: ServerOptions) {
   });
   let active = 0;
   async function limited<T>(fn: () => Promise<T>): Promise<T> {
-    if (active >= 8)
+    if (active >= maxConcurrentAnalysis)
       throw new YomichiError(
         "BUSY",
         "Analysis capacity reached; retry shortly.",
@@ -204,26 +262,30 @@ export async function buildApp(options: ServerOptions) {
     }
   }
   /** The Ichiran engine analyzes when its dataset is active ("auto"). */
-  async function run(input: AnalyzeOptions) {
+  async function run(repo: ExtendedRepository, input: AnalyzeOptions) {
     const { engine: choice = "auto", ...rest } = input;
-    const repo = options.repository();
     const engine = choice === "legacy" ? null : ((await repo.ichiran?.()) ?? null);
     if (!engine && choice === "ichiran") throw ichiranNotReady();
-    return limited(async () => {
-      if (engine) return analyzeIchiran(engine, rest);
-      try {
-        return await analyze(repo, rest);
-      } catch (e) {
-        // neither engine has data: name both ways to provide it
-        if (choice === "auto" && e instanceof YomichiError && e.code === "DICTIONARY_NOT_READY")
-          throw new YomichiError(
-            "DICTIONARY_NOT_READY",
-            "No dictionary is configured. Set ICHIRAN_DATABASE_URL to an Ichiran database (README, Quick start) and restart, or import JMdict with npm run import:jmdict.",
-            503,
-          );
-        throw e;
-      }
-    });
+    if (engine) return analyzeIchiran(engine, rest, maxTextLength);
+    try {
+      return await analyze(repo, rest, maxTextLength);
+    } catch (e) {
+      // neither engine has data: name both ways to provide it
+      if (choice === "auto" && e instanceof YomichiError && e.code === "DICTIONARY_NOT_READY")
+        throw new YomichiError(
+          "DICTIONARY_NOT_READY",
+          "No dictionary is configured. Set ICHIRAN_DATABASE_URL to an Ichiran database (README, Quick start) and restart, or import JMdict with npm run import:jmdict.",
+          503,
+        );
+      throw e;
+    }
+  }
+  async function analyzeItem(req: FastifyRequest, job: () => Promise<Analysis>): Promise<BatchAnalysisItem> {
+    try {
+      return { ok: true, analysis: await job() };
+    } catch (e) {
+      return requestFailure(e, req);
+    }
   }
   async function ichiranEngine(): Promise<IchiranEngine> {
     const engine = await options.repository().ichiran?.();
@@ -253,6 +315,7 @@ export async function buildApp(options: ServerOptions) {
     return reply.code(ready ? 200 : 503).send({
       ready,
       dictionary,
+      limits,
       ...(ichiran ? { ichiran } : {}),
       ...(Object.keys(errors).length ? { errors } : {}),
     });
@@ -260,8 +323,76 @@ export async function buildApp(options: ServerOptions) {
   app.get("/openapi.json", async () => app.swagger());
   app.post<{ Body: AnalyzeOptions }>(
     "/v1/analyze",
-    { schema: { body, summary: "Analyze Japanese text", tags: ["analysis"] } },
-    async (req) => run(req.body),
+    {
+      schemaErrorFormatter: analysisValidationError,
+      schema: { body, summary: "Analyze Japanese text", tags: ["analysis"] },
+    },
+    async (req) => limited(() => run(options.repository(), req.body)),
+  );
+  app.post<{ Body: { items: unknown[] }; Reply: BatchAnalysis }>(
+    "/v1/analyze/batch",
+    {
+      schema: {
+        body: {
+          type: "object",
+          required: ["items"],
+          additionalProperties: false,
+          properties: {
+            items: { type: "array", minItems: 1, maxItems: MAX_BATCH_ITEMS, items: {} },
+          },
+        },
+        summary: "Analyze a batch of Japanese text segments",
+        description: "Each item accepts the same fields as /v1/analyze and has its own result or error.",
+        tags: ["analysis"],
+      },
+    },
+    async (req) => limited(async () => {
+      const validate = req.compileValidationSchema(body, "body");
+      const repo = options.repository();
+      const items: BatchAnalysisItem[] = [];
+      for (const item of req.body.items) {
+        items.push(await analyzeItem(req, () => {
+          if (!validate(item)) throw analysisValidationError(validate.errors ?? []);
+          return run(repo, item as AnalyzeOptions);
+        }));
+      }
+      return { items };
+    }),
+  );
+  app.post<{ Body: AnalyzeOptions; Reply: LongAnalysis }>(
+    "/v1/analyze/long",
+    {
+      schemaErrorFormatter: analysisValidationError,
+      schema: {
+        body: analysisBody(maxLongTextLength),
+        summary: "Split and analyze a Japanese passage",
+        tags: ["analysis"],
+      },
+    },
+    async (req) => {
+      validateOptions(req.body, maxLongTextLength);
+      const { text, segmentationHints, ...settings } = req.body;
+      return limited(async () => {
+        const repo = options.repository();
+        const items: LongAnalysis["items"] = [];
+        for (const chunk of splitAnalysisText(text, maxTextLength, MAX_BATCH_ITEMS)) {
+          const { start, end } = chunk;
+          if (!chunk.text.trim()) {
+            items.push({ start, end, ok: true, analysis: null });
+            continue;
+          }
+          const result = await analyzeItem(req, () => run(repo, {
+            ...settings,
+            text: chunk.text,
+            segmentationHints: segmentationHints
+              ?.filter((offset) => offset > start && offset < end)
+              .map((offset) => offset - start),
+          }));
+          items.push({ start, end, ...result });
+        }
+        return { text, offsetUnit: "utf16", items };
+      });
+    },
   );
   for (const route of ["reading", "romanize"] as const) {
     app.post<{
@@ -269,11 +400,12 @@ export async function buildApp(options: ServerOptions) {
     }>(
       "/v1/" + route,
       {
+        schemaErrorFormatter: analysisValidationError,
         schema: {
           body: {
             ...body,
             properties: {
-              ...fields,
+              ...body.properties,
               mode: { type: "string", enum: ["analyze", "kana"] },
             },
           },
@@ -283,7 +415,7 @@ export async function buildApp(options: ServerOptions) {
         },
       },
       async (req) => {
-        validateOptions(req.body);
+        validateOptions(req.body, maxTextLength);
         if (req.body.mode === "kana") {
           const reading = toHiragana(req.body.text);
           return route === "reading"
@@ -293,11 +425,11 @@ export async function buildApp(options: ServerOptions) {
                 mode: "kana",
               };
         }
-        const result = await run({
+        const result = await limited(() => run(options.repository(), {
           ...req.body,
           limit: 1,
           includeGlosses: false,
-        });
+        }));
         const tokens = result.candidates[0].tokens;
         return {
           ...(route === "reading"
@@ -524,7 +656,7 @@ export async function buildApp(options: ServerOptions) {
   app.post<{ Body: { text: string } }>(
     "/v1/characters",
     {
-      schema: { body: conversionBody({ text }), tags: ["conversion"] },
+      schema: { body: conversionBody({ text: textField(1000) }), tags: ["conversion"] },
     },
     async (req) => ({
       normalized: normalizeJapanese(req.body.text),
@@ -664,9 +796,10 @@ export async function buildApp(options: ServerOptions) {
   app.post<{ Body: { text: string; method?: IchiranMethodName; limit?: number } }>(
     "/v1/ichiran/analyze",
     {
+      schemaErrorFormatter: analysisValidationError,
       schema: {
         body: conversionBody({
-          text,
+          text: analysisText,
           method: { type: "string", enum: [...Object.keys(ROMANIZATION_METHODS), "kana", "text"] },
           limit: { type: "integer", minimum: 1, maximum: 5 },
         }),
@@ -675,23 +808,22 @@ export async function buildApp(options: ServerOptions) {
         tags: ["ichiran"],
       },
     },
-    async (req) => {
-      validateOptions({ text: req.body.text });
+    async (req) => limited(async () => {
+      validateOptions({ text: req.body.text }, maxTextLength);
       const engine = await ichiranEngine();
-      return limited(() =>
-        ichiranResult(engine, req.body.text, {
-          method: req.body.method,
-          limit: req.body.limit ?? 5,
-        }),
-      );
-    },
+      return ichiranResult(engine, req.body.text, {
+        method: req.body.method,
+        limit: req.body.limit ?? 5,
+      });
+    }),
   );
   app.post<{ Body: { text: string; method?: string; limit?: number } }>(
     "/v1/ichiran/segment",
     {
+      schemaErrorFormatter: analysisValidationError,
       schema: {
         body: conversionBody({
-          text,
+          text: analysisText,
           method: ichiranMethod,
           limit: { type: "integer", minimum: 1, maximum: 5 },
         }),
@@ -700,25 +832,24 @@ export async function buildApp(options: ServerOptions) {
         tags: ["ichiran"],
       },
     },
-    async (req) => {
-      validateOptions({ text: req.body.text });
+    async (req) => limited(async () => {
+      validateOptions({ text: req.body.text }, maxTextLength);
       const engine = await ichiranEngine();
       return {
-        result: await limited(() =>
-          romanizeStar(engine.store, engine.source, req.body.text, {
-            method: ROMANIZATION_METHODS[req.body.method ?? "hepburn-traditional"],
-            limit: req.body.limit ?? 1,
-          }),
-        ),
+        result: await romanizeStar(engine.store, engine.source, req.body.text, {
+          method: ROMANIZATION_METHODS[req.body.method ?? "hepburn-traditional"],
+          limit: req.body.limit ?? 1,
+        }),
       };
-    },
+    }),
   );
   app.post<{ Body: { text: string; method?: string; info?: boolean } }>(
     "/v1/ichiran/romanize",
     {
+      schemaErrorFormatter: analysisValidationError,
       schema: {
         body: conversionBody({
-          text,
+          text: analysisText,
           method: ichiranMethod,
           info: { type: "boolean" },
         }),
@@ -726,22 +857,20 @@ export async function buildApp(options: ServerOptions) {
         tags: ["ichiran"],
       },
     },
-    async (req) => {
-      validateOptions({ text: req.body.text });
+    async (req) => limited(async () => {
+      validateOptions({ text: req.body.text }, maxTextLength);
       const engine = await ichiranEngine();
-      const r = await limited(() =>
-        ichiranRomanize(engine.store, engine.source, req.body.text, {
-          method: ROMANIZATION_METHODS[req.body.method ?? "hepburn-traditional"],
-          withInfo: req.body.info ?? false,
-        }),
-      );
+      const r = await ichiranRomanize(engine.store, engine.source, req.body.text, {
+        method: ROMANIZATION_METHODS[req.body.method ?? "hepburn-traditional"],
+        withInfo: req.body.info ?? false,
+      });
       return {
         romanization: r.text,
         ...(req.body.info
           ? { info: r.info.map(([word, gloss]) => ({ word, gloss })) }
           : {}),
       };
-    },
+    }),
   );
   app.get<{ Querystring: { text: string; reading?: string; root?: string } }>(
     "/v1/ichiran/word",

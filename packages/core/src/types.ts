@@ -88,6 +88,31 @@ export interface Analysis {
   candidates: Candidate[];
   warnings: string[];
 }
+export type BatchAnalysisItem =
+  | { ok: true; analysis: Analysis }
+  | { ok: false; status: number; error: { code: string; message: string } };
+
+export interface BatchAnalysis {
+  items: BatchAnalysisItem[];
+}
+
+export interface LongAnalysis {
+  text: string;
+  offsetUnit: "utf16";
+  items: ({ start: number; end: number } & (
+    BatchAnalysisItem | { ok: true; analysis: null }
+  ))[];
+}
+
+export interface AnalysisLimits {
+  maxTextLength: number;
+  maxLongTextLength: number;
+  bodyLimit: number;
+  maxBatchItems: number;
+  maxConcurrentAnalysis: number;
+  rateLimitPerMinute: number;
+}
+
 export class YomichiError extends Error {
   constructor(
     public code: string,

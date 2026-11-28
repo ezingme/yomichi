@@ -12,16 +12,18 @@ import {
   type Token,
 } from "./types.js";
 export const ENGINE_VERSION = "0.1.0-alpha.1";
-export function validateOptions(o: AnalyzeOptions): void {
+export const DEFAULT_ANALYSIS_TEXT_LENGTH = 500;
+
+export function validateOptions(o: AnalyzeOptions, maxTextLength = DEFAULT_ANALYSIS_TEXT_LENGTH): void {
   if (
     !o ||
     typeof o.text !== "string" ||
     !o.text.trim() ||
-    Array.from(o.text).length > 500
+    Array.from(o.text).length > maxTextLength
   )
     throw new YomichiError(
       "INVALID_TEXT",
-      "Text must contain 1–500 Unicode characters.",
+      `Text must contain 1–${maxTextLength} Unicode characters.`,
     );
   if (
     o.limit !== undefined &&
@@ -42,6 +44,7 @@ export function validateOptions(o: AnalyzeOptions): void {
     ].includes(o.romanization)
   )
     throw new YomichiError("INVALID_ROMANIZATION", "Unsupported romanization.");
+  if (o.segmentationHints === undefined) return;
   const boundaries = new Set([0]);
   let n = 0;
   for (const c of o.text) {
@@ -49,11 +52,8 @@ export function validateOptions(o: AnalyzeOptions): void {
     boundaries.add(n);
   }
   if (
-    o.segmentationHints !== undefined &&
-    (!Array.isArray(o.segmentationHints) ||
-      o.segmentationHints.some(
-        (p) => !Number.isInteger(p) || !boundaries.has(p),
-      ))
+    !Array.isArray(o.segmentationHints) ||
+    o.segmentationHints.some((p) => !Number.isInteger(p) || !boundaries.has(p))
   )
     throw new YomichiError(
       "INVALID_HINTS",
@@ -63,8 +63,9 @@ export function validateOptions(o: AnalyzeOptions): void {
 export async function analyze(
   repo: DictionaryRepository,
   o: AnalyzeOptions,
+  maxTextLength = DEFAULT_ANALYSIS_TEXT_LENGTH,
 ): Promise<Analysis> {
-  validateOptions(o);
+  validateOptions(o, maxTextLength);
   const metadata = await repo.metadata();
   if (!metadata || !metadata.entryCount)
     throw new YomichiError(

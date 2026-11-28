@@ -20,15 +20,17 @@ import type { KanjiWordStatistics } from "../../dictionary/src/repository.js";
 import type {
   Analysis,
   AnalyzeOptions,
+  BatchAnalysis,
   Entry,
   Kanji,
+  LongAnalysis,
   Romanization,
 } from "../../core/src/types.js";
 import type {
   IchiranMethodName,
   IchiranResult,
 } from "../../core/src/ichiran/index.js";
-export type { Analysis, AnalyzeOptions, Entry, Kanji, IchiranResult };
+export type { Analysis, AnalyzeOptions, BatchAnalysis, Entry, Kanji, LongAnalysis, IchiranResult };
 export class YomichiClientError extends Error {
   constructor(
     public status: number,
@@ -119,6 +121,12 @@ export class YomichiClient {
   }
   analyze(options: AnalyzeOptions) {
     return this.request<Analysis>("/v1/analyze", options);
+  }
+  analyzeBatch(items: AnalyzeOptions[]) {
+    return this.request<BatchAnalysis>("/v1/analyze/batch", { items });
+  }
+  analyzeLong(options: AnalyzeOptions) {
+    return this.request<LongAnalysis>("/v1/analyze/long", options);
   }
   search(q: string, limit = 20) {
     return this.request<{ items: Entry[] }>(

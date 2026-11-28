@@ -21,6 +21,7 @@ let locale: Locale = "en",
   result: Analysis | null = null,
   // Ichiran engine available on the server: analysis is shown as on ichi.moe
   ichiranEngine = false,
+  maxTextLength = 500,
   ichiranData: IchiranResult | null = null,
   picks: number[] = [],
   selected = 0,
@@ -106,6 +107,7 @@ function translate() {
   $<HTMLSelectElement>("annotation").options[1].text = t().romaji;
   if (!result) $("detail-content").textContent = t().select;
   engineNote();
+  updateCount();
 }
 /** The note names the engine that produced the shown analysis. */
 function engineNote() {
@@ -143,6 +145,11 @@ async function status() {
     $("version").textContent =
       d.ichiran?.version ?? d.dictionary?.version ?? "";
     ichiranEngine = !!d.ichiran;
+    const reportedLimit = d.limits?.maxTextLength;
+    if (Number.isSafeInteger(reportedLimit) && reportedLimit > 0) {
+      maxTextLength = reportedLimit;
+      updateCount();
+    }
   } catch {
     $("status").textContent = t().offline;
   }
@@ -340,8 +347,9 @@ $("form").addEventListener("submit", async (event) => {
     $<HTMLTextAreaElement>("input").focus();
     return;
   }
-  if (Array.from(text).length > 500) {
-    showError(new Error("Maximum 500 characters."));
+  const max = inputLimit();
+  if (Array.from(text).length > max) {
+    showError(new Error(t().tooLong(max)));
     return;
   }
   reset();
@@ -508,9 +516,13 @@ for (const button of document.querySelectorAll<HTMLButtonElement>(
     translate();
     $<HTMLFormElement>("form").requestSubmit();
   };
+function inputLimit() {
+  const isConversion = mode === "tools" && $<HTMLSelectElement>("tool").value === "romanize";
+  return mode === "analyze" || isConversion ? maxTextLength : 500;
+}
 function updateCount() {
   $("count").textContent =
-    Array.from($<HTMLTextAreaElement>("input").value).length + " / 500";
+    Array.from($<HTMLTextAreaElement>("input").value).length + " / " + inputLimit();
 }
 $("input").addEventListener("input", updateCount);
 $("input").addEventListener("keydown", (e) => {

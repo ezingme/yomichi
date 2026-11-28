@@ -2,6 +2,8 @@ import { buildApp } from "./app.js";
 import { createPool } from "../../dictionary/src/connection.js";
 import { PostgresDictionary } from "../../dictionary/src/repository.js";
 import { describeError } from "../../dictionary/src/db-errors.js";
+const numericEnv = (name: string) =>
+  process.env[name] === undefined ? undefined : Number(process.env[name]);
 const pool = createPool();
 // Optional: analyze with an Ichiran database directly (read-only) instead of
 // an imported Ichiran-model dataset.
@@ -20,7 +22,10 @@ const app = await buildApp({
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
-  rateMax: Number(process.env.RATE_LIMIT ?? 60),
+  rateMax: numericEnv("RATE_LIMIT"),
+  maxTextLength: numericEnv("MAX_TEXT_LENGTH"),
+  bodyLimit: numericEnv("BODY_LIMIT"),
+  maxConcurrentAnalysis: numericEnv("MAX_CONCURRENT_ANALYSIS"),
 });
 app.addHook("onClose", async () => {
   await pool.end();

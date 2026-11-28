@@ -110,3 +110,45 @@ test("SDK preserves the status of non-JSON proxy errors without retrying", async
   );
   assert.equal(calls, 1);
 });
+
+test("SDK long analysis splits at sentences and preserves punctuation and UTF-16 offsets", async (t) => {
+  const app = await buildApp({
+    repository: () => new MemoryDictionary([entry("1", "食べる", "たべる", "v1")]),
+    maxTextLength: 5,
+  });
+  t.after(() => app.close());
+  const url = await app.listen({ host: "127.0.0.1", port: 0 });
+  const api = new YomichiClient(url);
+  const text = "𠮷猫。食べる。\n\n\n\n\n\n猫を食べる。";
+  const hint = text.lastIndexOf("べ");
+  const result = await api.analyzeLong({ text, segmentationHints: [hint] });
+  assert.equal(result.text, text);
+  assert.equal(result.offsetUnit, "utf16");
+  const chunks = result.items.map(({ start, end }) => text.slice(start, end));
+  assert.deepEqual(chunks, ["𠮷猫。", "食べる。\n", "\n\n\n\n\n", "猫を食べる", "。"]);
+  assert.equal(chunks.join(""), text);
+  for (const [index, item] of result.items.entries()) {
+    assert.ok(item.ok);
+    if (index === 2) {
+      assert.equal(item.analysis, null);
+      continue;
+    }
+    assert.equal(item.analysis?.text, chunks[index]);
+    const tokens = item.analysis!.candidates[0].tokens;
+    assert.equal(tokens.map(({ start, end }) => text.slice(item.start + start, item.start + end)).join(""), chunks[index]);
+    if (index === 3) assert.ok(tokens.some(({ start }) => item.start + start === hint));
+  }
+  await assert.rejects(
+    () => api.analyzeLong({ text, segmentationHints: [1] }),
+    (error: unknown) => error instanceof YomichiClientError && error.code === "INVALID_HINTS",
+  );
+  const atCapacity = "猫。ここ".repeat(20);
+  const full = await api.analyzeLong({ text: atCapacity });
+  assert.equal(full.items.length, 16);
+  assert.ok(full.items.every((item) => item.ok && item.end - item.start === 5));
+  await assert.rejects(
+    () => api.analyzeLong({ text: atCapacity + "猫" }),
+    (error: unknown) => error instanceof YomichiClientError && error.code === "INVALID_TEXT",
+  );
+  assert.equal((await api.analyzeBatch([{ text: "猫" }, { text: "食べる" }])).items.length, 2);
+});
