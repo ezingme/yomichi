@@ -2,6 +2,8 @@
 
 **Japanese, word by word.** An open-source TypeScript Japanese text analysis engine, PostgreSQL-backed HTTP API, lightweight SDK, CLI, and independent multilingual Playground.
 
+[About Yomichi](ABOUT.md)
+
 > **0.1 alpha.** Yomichi includes a TypeScript port of the [Ichiran](https://github.com/tshatrov/ichiran) analyzer and of its JMdict database build ([details](docs/ICHIRAN-PORT.md)). Reading the Ichiran release database, the port matched live Ichiran on all 5,000 sentences of a deterministic Tatoeba sample: every path, score and gloss/conjugation JSON field. A model built from JMdict in TypeScript matched the top segmentation on 4,998 of those sentences with the built-in conjugation rules, and on all 5,000 with JMdictDB's rules. These are recorded comparisons on that corpus, not a guarantee for every input. The earlier engine is kept as `engine: "legacy"`; its [capability audit](docs/ICHIRAN-COVERAGE.md) is unchanged.
 
 ## What works
