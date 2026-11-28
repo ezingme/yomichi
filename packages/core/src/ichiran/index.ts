@@ -10,7 +10,7 @@ import { DEFAULT_METHOD, METHODS, type RomanizationMethod } from "./romanize.js"
 import { joinParts, kanjiInfoJson, matchReadingsJson, romanizeWordInfo, wordInfoGlossJson, wordInfoStr, type Json } from "./output.js";
 import { IchiranStore, runWithStore, type IchiranSource } from "./store.js";
 import { ichiranMethod, projectAnalysis } from "./yomichi.js";
-import { ENGINE_VERSION, validateOptions } from "../engine.js";
+import { DEFAULT_ANALYSIS_TEXT_LENGTH, ENGINE_VERSION, validateOptions } from "../engine.js";
 import type { Analysis, AnalyzeOptions, DictionaryMetadata } from "../types.js";
 
 export * from "./store.js";
@@ -159,8 +159,12 @@ export interface IchiranEngine {
 }
 
 /** Yomichi /v1/analyze over the Ichiran engine. */
-export async function analyzeIchiran(engine: IchiranEngine, o: AnalyzeOptions): Promise<Analysis> {
-  validateOptions(o);
+export async function analyzeIchiran(
+  engine: IchiranEngine,
+  o: AnalyzeOptions,
+  maxTextLength = DEFAULT_ANALYSIS_TEXT_LENGTH,
+): Promise<Analysis> {
+  validateOptions(o, maxTextLength);
   const opts = {
     limit: o.limit ?? 1,
     method: ichiranMethod(o.romanization),

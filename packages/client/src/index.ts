@@ -20,56 +20,98 @@ import type { KanjiWordStatistics } from "../../dictionary/src/repository.js";
 import type {
   Analysis,
   AnalyzeOptions,
+  BatchAnalysis,
   Entry,
   Kanji,
+  LongAnalysis,
   Romanization,
 } from "../../core/src/types.js";
 import type {
   IchiranMethodName,
   IchiranResult,
 } from "../../core/src/ichiran/index.js";
-export type { Analysis, AnalyzeOptions, Entry, Kanji, IchiranResult };
+export type { Analysis, AnalyzeOptions, BatchAnalysis, Entry, Kanji, LongAnalysis, IchiranResult };
 export class YomichiClientError extends Error {
   constructor(
     public status: number,
     public code: string,
     message: string,
     public candidates: VerbInflectionCandidate[] = [],
+    public retryAfterMs?: number,
   ) {
     super(message);
   }
 }
+
+const MAX_RETRY_DELAY_MS = 60_000;
+
+function retryAfterMs(header: string | null): number | undefined {
+  const value = header?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (!/^[a-z]/i.test(value)) return undefined;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 export class YomichiClient {
   private base: string;
+  private readonly maxRetries: number;
   constructor(
     baseUrl: string,
     private options: {
       apiKey?: string;
       fetch?: typeof fetch;
       timeoutMs?: number;
+      /** Retries on HTTP 429. Set to 0 if the caller manages its own queue. */
+      maxRetries?: number;
     } = {},
   ) {
     this.base = baseUrl.replace(/\/$/, "");
+    this.maxRetries = options.maxRetries ?? 2;
+    if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0)
+      throw new RangeError("maxRetries must be a nonnegative safe integer.");
   }
   private async request<T>(path: string, body?: unknown): Promise<T> {
-    const response = await (this.options.fetch ?? fetch)(this.base + path, {
+    const send = this.options.fetch ?? fetch;
+    const url = this.base + path;
+    const request: RequestInit = {
       method: body === undefined ? "GET" : "POST",
       headers: {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...(this.options.apiKey ? { "x-api-key": this.options.apiKey } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.options.timeoutMs ?? 20000),
-    });
-    const data = await response.json();
-    if (!response.ok)
+    };
+    for (let attempt = 0; ; attempt++) {
+      const response = await send(url, {
+        ...request,
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 20_000),
+      });
+      if (response.ok) return (await response.json()) as T;
+
+      const rateLimited = response.status === 429;
+      const waitMs = rateLimited
+        ? retryAfterMs(response.headers.get("retry-after"))
+        : undefined;
+      if (rateLimited && attempt < this.maxRetries) {
+        const delayMs = waitMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS);
+        if (delayMs <= MAX_RETRY_DELAY_MS) {
+          void response.body?.cancel().catch(() => {});
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+      }
+
+      const data = await response.json().catch(() => null);
       throw new YomichiClientError(
         response.status,
-        data.error?.code ?? "HTTP_ERROR",
-        data.error?.message ?? `HTTP ${response.status}`,
-        data.candidates ?? [],
+        data?.error?.code ?? (rateLimited ? "RATE_LIMITED" : "HTTP_ERROR"),
+        data?.error?.message ?? `HTTP ${response.status}`,
+        data?.candidates ?? [],
+        waitMs,
       );
-    return data as T;
+    }
   }
   verbInflections(options: VerbInflectionRequest) {
     return this.request<DictionaryVerbInflections>(
@@ -79,6 +121,12 @@ export class YomichiClient {
   }
   analyze(options: AnalyzeOptions) {
     return this.request<Analysis>("/v1/analyze", options);
+  }
+  analyzeBatch(items: AnalyzeOptions[]) {
+    return this.request<BatchAnalysis>("/v1/analyze/batch", { items });
+  }
+  analyzeLong(options: AnalyzeOptions) {
+    return this.request<LongAnalysis>("/v1/analyze/long", options);
   }
   search(q: string, limit = 20) {
     return this.request<{ items: Entry[] }>(

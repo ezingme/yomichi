@@ -139,6 +139,8 @@ curl http://localhost:3000/v1/analyze \
 | Endpoint                                                                                           | Description                                                                                                                                           |
 | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /v1/analyze`                                                                                 | Dictionary analysis; `limit` 1–5, `romanization`, `includeGlosses`, `includeConjugation`, `segmentationHints`, `engine` (`auto`, `ichiran`, `legacy`) |
+| `POST /v1/analyze/batch`                                                                           | Analyze up to 16 segments with independent results in input order |
+| `POST /v1/analyze/long`                                                                            | Split a passage into segments and analyze them with offsets into the original text |
 | `POST /v1/verbs/inflections` | Dictionary-driven verb paradigm V2: variants, readings, usage notes and separate expressions. Accepts `word` and optional `reading`, `entryId`, `senseId`, `pos`; ambiguity returns candidates (409). Requires an Ichiran source. [Contract and integration](docs/VERB-INFLECTIONS.md). |
 | `POST /v1/reading`                                                                                 | Reading extraction; `mode: "kana"` converts katakana only without dictionary analysis                                                                 |
 | `POST /v1/romanize`                                                                                | Kana conversion or full analysis; `romanization: "hepburn"` or `"kunrei"`                                                                             |
@@ -150,9 +152,17 @@ curl http://localhost:3000/v1/analyze \
 | `GET /healthz`, `GET /readyz`                                                                      | Process liveness and dictionary readiness                                                                                                             |
 | `GET /openapi.json`, `GET /docs`                                                                   | API schema and interactive documentation                                                                                                              |
 
-Maximum sentence length: 500 Unicode code points. Offsets/hints are **UTF-16 code units** into the unmodified input: `input.slice(token.start, token.end)` reconstructs every token. Hints may include text start/end but cannot split a surrogate pair. Scores are heuristic ranks, **not probabilities**. Top-K refers to segmentation paths; lexical alternatives are attached to each word. Unknown readings are `null`, never guessed. `components` contains recursive grammatical components where a productive rule was used. Grammar-only components have no invented dictionary ID or gloss; fused counter readings may have `null` component readings. Search is bounded (three compound layers, finite candidate beam), so arbitrary-depth or exact global scoring parity is not promised. Conjugation labels are English in this alpha.
+The HTTP analyzer defaults to 2,000 Unicode code points per segment. `/readyz` reports the current limits, and OpenAPI shows the configured text bounds. Offsets and hints are **UTF-16 code units** into the unmodified text: `input.slice(token.start, token.end)` reconstructs every token. Hints may include text start/end but cannot split a surrogate pair. Scores are heuristic ranks, **not probabilities**. Top-K refers to segmentation paths; lexical alternatives are attached to each word. Unknown readings are `null`, never guessed. `components` contains recursive grammatical components where a productive rule was used. Grammar-only components have no invented dictionary ID or gloss; fused counter readings may have `null` component readings. Search is bounded (three compound layers, finite candidate beam), so arbitrary-depth or exact global scoring parity is not promised. Conjugation labels are English in this alpha.
 
 Additional tools: `POST /v1/deromanize`, `/v1/suggest`, `/v1/numbers`, `/v1/characters`, `/v1/kanji/align`; `GET /v1/kanji/:char/words`, `/stats`, `/readings?reading=...`. OpenAPI lists request schemas. Number values are decimal strings so large integers survive JSON. Suggestions come from the imported dictionary; conversion candidates are kana only. Corpus frequencies unavailable from source data remain `null`.
+
+### Batch and passage analysis
+
+Send `{"items":[{"text":"猫です。"},{"text":"犬です。","limit":3}]}` to `/v1/analyze/batch`. Each item accepts the same options as `/v1/analyze`.
+
+Send `{"text":"...","limit":3,"romanization":"hepburn"}` to `/v1/analyze/long` for an unsplit passage. It accepts up to 16 segments and an upper bound of 32,000 code points with the default configuration, subject to the same HTTP request body limit. Splitting prefers Japanese sentence endings and newlines and falls back to Unicode character boundaries. The response includes the original `text`, `offsetUnit: "utf16"`, and each segment's `start` and `end` in the original passage. Add the segment's `start` to token offsets inside its `analysis` to locate them in the full text. A whitespace-only span has `analysis: null`.
+
+An accepted batch or passage returns HTTP 200 and an `items` array in input order. Each item contains `{ok: true, analysis}` or `{ok: false, status, error: {code, message}}`. Check each result before checkpointing the corresponding file/question/segment. An invalid envelope, oversized request body, or saturated server returns an HTTP error for the entire request. The server analyzes segments sequentially within each request and applies the same concurrency limit to single, batch, and passage analysis.
 
 ## Packages and CLI
 
@@ -168,6 +178,8 @@ npm run cli -- search '食べ'
 import { YomichiClient } from "@yomichi/client";
 const api = new YomichiClient("http://localhost:3000");
 const result = await api.analyze({ text: "猫は魚を食べました。", limit: 3 });
+const batch = await api.analyzeBatch([{ text: "猫です。" }, { text: "犬です。" }]);
+const passage = await api.analyzeLong({ text: "猫です。犬です。", limit: 3 });
 ```
 
 | Workspace             | Role                                                  |
@@ -186,6 +198,17 @@ const result = await api.analyze({ text: "猫は魚を食べました。", limit
 `docker compose up --build api` runs the API after the database. Inside Compose the database host is `db`, so set `ICHIRAN_DATABASE_URL=postgresql://yomichi:…@db:5432/ichiran` for the `api` service. Initialize schema/import from the host as above, or run the corresponding root script in the built image. Database data persists in the Compose volume; source dictionaries are a read-only mount. The image includes import tooling, so it is a functional baseline rather than a size-optimized runtime image.
 
 Use a reverse proxy for TLS and deployment-level request limits. Bindings in Compose are localhost-only. `API_KEY` protects `/v1/*`; **never embed a private key in `VITE_*` or frontend JavaScript**. A public Playground needs a rate-limited public endpoint or a server-side proxy with its own quotas. Default IP rate limiting trusts the socket address, not arbitrary forwarding headers; configure your trusted edge deliberately. Input text is not logged by the application.
+
+Set these API values in `.env`. To apply them with Compose, run `docker compose up -d --build --force-recreate api`.
+
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| `MAX_TEXT_LENGTH` | 2000 | Unicode code points per analysis segment |
+| `BODY_LIMIT` | 65536 | HTTP request body size in bytes, including JSON overhead |
+| `MAX_CONCURRENT_ANALYSIS` | 8 | Active analysis requests per API process |
+| `RATE_LIMIT` | 60 | HTTP requests per minute per IP |
+
+For a private batch workload, set `RATE_LIMIT=600` if the deployment can sustain that rate. Both quota exhaustion (`RATE_LIMITED`) and temporary analysis saturation (`BUSY`) return HTTP 429 with `Retry-After`. The SDK retries 429 up to twice by default, honoring that header for waits of up to 60 seconds per retry and backing off when the header is absent. Set `maxRetries: 0` if the caller handles retries, and use `YomichiClientError.retryAfterMs` when the server specifies a wait. The SDK's `timeoutMs` applies to each HTTP attempt.
 
 Imports require a dedicated connection and run in a transaction; a failed/empty import leaves the active version unchanged. Old versions are retained to keep in-flight requests consistent. Provision disk headroom for old/new dictionaries, indexes and WAL. Garbage collection of obsolete datasets is a manual operator task; do not delete a dataset while requests may still use it. Database migration is explicit, never an automatic dictionary build at API startup. No storage-size or RAM reduction is claimed yet.
 
